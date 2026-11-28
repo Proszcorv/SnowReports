@@ -77,7 +77,19 @@ body[data-fx="frost"]::before{content:"";position:fixed;inset:0;pointer-events:n
 @media (prefers-color-scheme:dark){
   body[data-fx="frost"]::before{background:linear-gradient(90deg,rgba(126,192,239,.25),transparent 22%,transparent 78%,rgba(126,192,239,.25))}
 }
+/* radar */
+.radar{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 0 6px;margin:0 0 18px}
+#map{height:320px;margin:0 16px;border-radius:12px;background:var(--frostbg);overflow:hidden}
+.rctl{display:flex;gap:10px;align-items:center;padding:10px 16px 2px}
+.rctl button{padding:6px 12px;min-width:44px}
+.rctl input[type=range]{flex:1;padding:0;border:0;background:none;accent-color:var(--frost)}
+#rtime{font-size:14px;color:var(--mute);min-width:44px;text-align:right}
+#radarNow{margin:2px 0 10px;color:var(--mute);font-size:14px}
+.hnote a{color:var(--frost)}
+@media (prefers-color-scheme:dark){.basemap{filter:invert(1) hue-rotate(180deg) brightness(.8) contrast(.9)}}
 </style>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 </head>
 <body>
 <canvas id="fx" aria-hidden="true"></canvas>
@@ -95,6 +107,16 @@ body[data-fx="frost"]::before{content:"";position:fixed;inset:0;pointer-events:n
 <section id="view" hidden>
   <div class="today" id="today"></div>
   <div class="hourly" id="hourly" hidden></div>
+  <section class="radar" id="radarBox" hidden>
+    <div class="hhead"><h2>Csapadékradar</h2><p id="radarNow">Radar betöltése…</p></div>
+    <div id="map" role="img" aria-label="Csapadékradar térkép"></div>
+    <div class="rctl">
+      <button type="button" class="ghost" id="rplay" aria-label="Lejátszás / szünet">⏸</button>
+      <input type="range" id="rslide" min="0" max="0" value="0" aria-label="Radar időpontja">
+      <span id="rtime"></span>
+    </div>
+    <p class="hnote">Radar: <a href="https://www.rainviewer.com/" target="_blank" rel="noopener">Weather data by RainViewer</a> · térkép: © OpenStreetMap-közreműködők. Az elmúlt ~2 óra látszik, előrejelzés nincs. A havat a szolgáltató külön színnel jelöli.</p>
+  </section>
   <div class="days" id="days"></div>
 </section>
 
@@ -294,24 +316,149 @@ function setFx(mode){
   if(mode!=='none'&&!FX.run){FX.run=true;requestAnimationFrame(fxFrame)}
   if(mode==='none')FX.x.clearRect(0,0,FX.w,FX.h);
 }
-// Az aktuális óra és a következő 2 óra alapján dönt az erősségről
-function fxFromHourly(h,off){
+// ===== Előrejelzés alapú mód (tartalék, ha nincs radar) =====
+function fxModeFromForecast(h,off){
   const nowH=new Date(Date.now()+off*1000).getUTCHours();
-  let s=0,g=0;
+  let sn=0,g=0;
   for(let i=nowH;i<Math.min(nowH+3,h.time.length);i++){
-    s=Math.max(s,h.snowfall[i]||0);
+    sn=Math.max(sn,h.snowfall[i]||0);
     g=Math.max(g,(h.wind_gusts_10m&&h.wind_gusts_10m[i])||0);
   }
   const t=h.temperature_2m[nowH];
-  let m='none';
-  if(s>=1||(s>=0.4&&g>=50))m='storm';
-  else if(s>=0.3)m='snow';
-  else if(s>=0.05)m='light';
-  else if(t!=null&&t<0)m='frost';
+  if(sn>=1||(sn>=0.4&&g>=50))return 'storm';
+  if(sn>=0.3)return 'snow';
+  if(sn>=0.05)return 'light';
+  if(t!=null&&t<0)return 'frost';
+  return 'none';
+}
+
+// ===== Radar (RainViewer) =====
+// Küszöbök: a radarkép pixeleiből dönt. Ha a valóságtól eltér, ezeket kell hangolni.
+const RVC={minAlpha:60,minCover:0.2,snowDiff:60,lightA:120,heavyA:200,maxAgeMin:35,R:4};
+const RV={host:'',frames:[]};
+const RM={map:null,marker:null,layers:[],idx:0,timer:null,playing:true};
+const LAST={h:null,off:0,t:0};
+
+async function rvLoadIndex(){
+  const r=await fetch('https://api.rainviewer.com/public/weather-maps.json');
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  const j=await r.json();
+  const past=(j.radar&&j.radar.past)||[];
+  if(!j.host||!past.length)throw new Error('üres radar-index');
+  RV.host=j.host;RV.frames=past;
+}
+function rvLoadImg(src){
+  return new Promise((res,rej)=>{
+    const im=new Image();im.crossOrigin='anonymous';
+    im.onload=()=>res(im);
+    im.onerror=()=>rej(new Error('a radarkép nem tölthető be (CORS vagy hálózat)'));
+    im.src=src;
+  });
+}
+function rvPixels(im){
+  const c=document.createElement('canvas');c.width=c.height=256;
+  const x=c.getContext('2d',{willReadFrequently:true});
+  x.drawImage(im,0,0,256,256);
+  const R=RVC.R;
+  return x.getImageData(128-R,128-R,2*R+1,2*R+1).data;
+}
+// A hely közepére igazított csempe: a középső pixel a településed.
+async function rvSample(){
+  const f=RV.frames[RV.frames.length-1];
+  const ageMin=(Date.now()/1000-f.time)/60;
+  if(ageMin>RVC.maxAgeMin)throw new Error('a legfrissebb radarkép '+Math.round(ageMin)+' perces, nem használom');
+  const lat=(+place.lat).toFixed(4),lon=(+place.lon).toFixed(4);
+  const base=`${RV.host}${f.path}/256/7/${lat}/${lon}/2/`;
+  const [a,b]=await Promise.all([rvLoadImg(base+'0_0.png'),rvLoadImg(base+'0_1.png')]);
+  const da=rvPixels(a),db=rvPixels(b);
+  let n=0,wet=0,sn=0,sumA=0;
+  for(let i=0;i<da.length;i+=4){
+    n++;const A=da[i+3];
+    if(A>=RVC.minAlpha){
+      wet++;sumA+=A;
+      const diff=Math.abs(da[i]-db[i])+Math.abs(da[i+1]-db[i+1])+Math.abs(da[i+2]-db[i+2]);
+      if(diff>RVC.snowDiff||Math.abs(A-db[i+3])>60)sn++;
+    }
+  }
+  const cover=wet/n;
+  return{present:cover>=RVC.minCover,cover,meanA:wet?sumA/wet:0,snowFrac:wet?sn/wet:0,ageMin,time:f.time};
+}
+// Radar + hőmérséklet + szél -> effekt mód
+function fxCombine(h,off,rad){
+  const nowH=new Date(Date.now()+off*1000).getUTCHours();
+  const t=h.temperature_2m[nowH];
+  let g=0;for(let i=nowH;i<Math.min(nowH+3,h.time.length);i++)g=Math.max(g,(h.wind_gusts_10m&&h.wind_gusts_10m[i])||0);
+  if(!rad)return{mode:fxModeFromForecast(h,off),src:'előrejelzés',kind:''};
+  if(!rad.present)return{mode:(t!=null&&t<0)?'frost':'none',src:'radar',kind:'nincs csapadék'};
+  const snowLike=rad.snowFrac>=0.5||(t!=null&&t<=0.5);
+  if(!snowLike)return{mode:'none',src:'radar',kind:'eső'};
+  const cls=rad.meanA<RVC.lightA?'light':(rad.meanA<RVC.heavyA?'snow':'heavy');
+  const mode=cls==='heavy'?(g>=45?'storm':'snow'):cls;
+  const kind=rad.snowFrac>=0.5?'hó':'hó vagy havas eső (0 °C körül)';
+  return{mode,src:'radar',kind};
+}
+function rvTime(ts){return new Date(ts*1000).toLocaleTimeString('hu-HU',{hour:'2-digit',minute:'2-digit'})}
+
+// Térkép és animáció
+function rvShow(i){
+  if(!RM.layers.length)return;
+  RM.idx=Math.max(0,Math.min(RM.layers.length-1,i));
+  RM.layers.forEach((l,k)=>l.setOpacity(k===RM.idx?0.8:0));
+  $('#rslide').value=RM.idx;
+  $('#rtime').textContent=rvTime(RV.frames[RM.idx].time);
+}
+function rvPlay(on){
+  RM.playing=on;clearInterval(RM.timer);
+  $('#rplay').textContent=on?'⏸':'▶';
+  if(!on)return;
+  RM.timer=setInterval(()=>{
+    if(document.hidden)return;
+    rvShow(RM.idx>=RM.layers.length-1?0:RM.idx+1);
+  },650);
+}
+function rvMap(){
+  if(typeof L==='undefined')throw new Error('a térképkönyvtár nem töltődött be');
+  const lat=+place.lat,lon=+place.lon;
+  $('#radarBox').hidden=false;
+  if(!RM.map){
+    RM.map=L.map('map',{attributionControl:false,minZoom:4,maxZoom:10,scrollWheelZoom:false}).setView([lat,lon],7);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,className:'basemap'}).addTo(RM.map);
+    $('#rplay').onclick=()=>rvPlay(!RM.playing);
+    $('#rslide').oninput=e=>{rvPlay(false);rvShow(+e.target.value)};
+  }else RM.map.setView([lat,lon],7);
+  RM.map.invalidateSize();
+  if(RM.marker)RM.map.removeLayer(RM.marker);
+  RM.marker=L.circleMarker([lat,lon],{radius:6,color:'#fff',weight:2,fillColor:'#1f5f8f',fillOpacity:1}).addTo(RM.map);
+  RM.layers.forEach(l=>RM.map.removeLayer(l));RM.layers=[];
+  RV.frames.forEach(f=>{
+    const l=L.tileLayer(`${RV.host}${f.path}/256/{z}/{x}/{y}/2/1_1.png`,{opacity:0,maxNativeZoom:7,maxZoom:10,zIndex:5});
+    l.addTo(RM.map);RM.layers.push(l);
+  });
+  $('#rslide').max=RV.frames.length-1;
+  rvShow(RV.frames.length-1);
+  rvPlay(true);
+}
+
+async function loadRadar(h,off){
+  let rad=null,err='';
+  try{await rvLoadIndex()}catch(e){err='radar-index: '+e.message}
+  if(RV.frames.length){
+    try{rvMap()}catch(e){err+=(err?' | ':'')+'térkép: '+e.message}
+    try{rad=await rvSample()}catch(e){err+=(err?' | ':'')+'mintavétel: '+e.message}
+  }
+  const r=fxCombine(h,off,rad);
   const f=new URLSearchParams(location.search).get('fx');
-  if(f&&(FXCFG[f]||f==='none'))m=f;
-  setFx(m);
-  return m;
+  setFx((f&&(FXCFG[f]||f==='none'))?f:r.mode);
+  let txt;
+  if(rad){
+    const kind=r.kind;
+    txt=`Radar szerint most (${rvTime(rad.time)}): ${kind}`
+      +(rad.present?` · lefedettség ${Math.round(rad.cover*100)}%, erősség ${Math.round(rad.meanA)}`:'');
+  }else{
+    txt='A radaros "most" állapot nem érhető el, az effekt az előrejelzésből jön.'+(err?' ('+err+')':'');
+  }
+  const el=$('#radarNow');if(el)el.textContent=txt;
+  if(!rad&&err)console.warn('Radar:',err);
 }
 
 async function loadHourly(){
@@ -320,14 +467,29 @@ async function loadHourly(){
     const u=`https://api.open-meteo.com/v1/forecast?latitude=${place.lat}&longitude=${place.lon}&hourly=temperature_2m,precipitation,snowfall,precipitation_probability,weather_code,is_day,wind_gusts_10m&forecast_days=1&timezone=auto`;
     const j=await (await fetch(u)).json();
     if(!j.hourly)throw new Error(j.reason||'nincs óránkénti adat');
-    renderHourly(j.hourly,j.utc_offset_seconds||0);
-    try{fxFromHourly(j.hourly,j.utc_offset_seconds||0)}catch(e2){console.warn('Effekt hiba:',e2)}
+    const off=j.utc_offset_seconds||0;
+    renderHourly(j.hourly,off);
+    LAST.h=j.hourly;LAST.off=off;LAST.t=Date.now();
+    try{await loadRadar(j.hourly,off)}
+    catch(e2){
+      console.warn('Radar/effekt hiba:',e2);
+      try{setFx(fxModeFromForecast(j.hourly,off))}catch(_){}
+    }
   }catch(e){
     try{setFx('none')}catch(_){}
     box.hidden=false;
     box.innerHTML='<p class="hnote" style="padding:0 16px">Az óránkénti adat most nem érhető el. ('+esc(e.message)+')</p>';
   }
 }
+// 10 percenként frissíti a radart és az effektet (az oldal nyitva tartása mellett)
+function radarRefresh(){
+  if(!place||!LAST.h||document.hidden)return;
+  if(Date.now()-LAST.t<9*60000)return;
+  LAST.t=Date.now();
+  loadRadar(LAST.h,LAST.off).catch(e=>console.warn('Radar frissítés:',e));
+}
+setInterval(radarRefresh,60000);
+document.addEventListener('visibilitychange',radarRefresh);
 
 if(place)load();
 </script>
